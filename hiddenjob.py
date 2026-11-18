@@ -9,8 +9,10 @@ human actions guarded by explicit flags.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import html
+import http.client
 import json
 import os
 import re
@@ -95,7 +97,7 @@ def fetch(url: str, timeout: int = 25) -> tuple[str, str]:
         if exc.code == 404:
             return "", url
         raise FetchBlocked(f"{url}: HTTP {exc.code}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         raise FetchBlocked(f"{url}: {exc}") from exc
     lower = body[:8000].lower()
     # Do not treat ordinary page text mentioning CAPTCHA as a block. Detect the
@@ -114,11 +116,11 @@ def fetch_json(url: str, timeout: int = 25, user_agent: str | None = None) -> ob
             return json.loads(response.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
         raise FetchBlocked(f"{url}: HTTP {exc.code}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
         raise FetchBlocked(f"{url}: {exc}") from exc
 
 
-def hackernews_jobs(limit: int = 50, timeout: int = 25) -> list[dict[str, object]]:
+def hackernews_jobs(limit: int = 50, timeout: int = 25, deadline: float | None = None) -> list[dict[str, object]]:
     """Fetch job postings from Hacker News via the public Firebase API.
 
     Uses only the official HN API (no page scraping). Returns job records in
@@ -133,12 +135,32 @@ def hackernews_jobs(limit: int = 50, timeout: int = 25) -> list[dict[str, object
         return []
     if not isinstance(ids, list):
         return []
-    records: list[dict[str, object]] = []
-    for job_id in ids[:limit]:
+    # Fetch items concurrently: 50 sequential requests at up to `timeout`
+    # seconds each could alone exceed a whole sync window on a slow day
+    # (Nov 17-18, 2026). Order is preserved by collecting per job_id first.
+    wanted = ids[:limit]
+    items: dict[object, object] = {}
+
+    def _fetch_item(job_id: object) -> tuple[object, object]:
         try:
-            item = fetch_json(f"https://hacker-news.firebaseio.com/v0/item/{job_id}.json", timeout=timeout)
+            return job_id, fetch_json(f"https://hacker-news.firebaseio.com/v0/item/{job_id}.json", timeout=timeout)
         except FetchBlocked:
-            continue
+            return job_id, None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(_fetch_item, job_id) for job_id in wanted]
+        for fut in futures:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                break
+            try:
+                job_id, item = fut.result(timeout=remaining)
+            except Exception:
+                continue
+            items[job_id] = item
+    records: list[dict[str, object]] = []
+    for job_id in wanted:
+        item = items.get(job_id)
         if not isinstance(item, dict) or item.get("type") != "job":
             continue
         title = str(item.get("title") or "Untitled posting")
@@ -707,9 +729,12 @@ def sitemap_entries(xml: str) -> tuple[list[str], list[str]]:
     return (locs, []) if tag == "sitemapindex" else ([], locs)
 
 
-def walk_sitemaps(seeds: list[str], max_urls: int = 5000) -> tuple[list[str], list[str]]:
+def walk_sitemaps(seeds: list[str], max_urls: int = 5000, deadline: float | None = None) -> tuple[list[str], list[str]]:
     queue, seen, urls, blocked = list(seeds), set(), [], []
     while queue and len(urls) < max_urls:
+        if deadline is not None and time.monotonic() > deadline:
+            blocked.append("sitemap walk stopped at source deadline; partial map set kept")
+            break
         sitemap = queue.pop(0)
         if sitemap in seen:
             continue
@@ -987,6 +1012,15 @@ def cmd_sync(args: argparse.Namespace) -> int:
     root = data_root(cfg, cfg_path)
     con = database(root)
     sources = list(cfg["sources"]) + host_sources(cfg)
+    # Cheap API feeds run before the expensive sitemap crawls, and every
+    # phase carries a wall-clock deadline: on Nov 17-18, 2026 the jobs.now
+    # crawl (first in config order, count-bounded only) consumed the whole
+    # sync window on slow-egress days, the outer timeout killed the run, and
+    # Hacker News / USAJOBS / ATS were never reached.
+    api_kinds = {"hackernews", "remoteok", "remotive", "arbeitnow", "usajobs", "usajobs_historic"}
+    sources = ([s for s in sources if isinstance(s, dict) and str(s.get("kind") or "") in api_kinds]
+               + [s for s in sources if not (isinstance(s, dict) and str(s.get("kind") or "") in api_kinds)])
+    source_deadline_secs = getattr(args, "source_deadline", 120) or 120
     for source in sources:
         if not isinstance(source, dict) or not isinstance(source.get("name"), str) or not source["name"].strip():
             raise SystemExit("Every source needs a non-empty name.")
@@ -1003,7 +1037,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
         kind = str(source.get("kind") or "")
         if kind in feed_fetchers:
             feed_limit = int(source.get("limit") or args.limit or 50)
-            records = feed_fetchers[kind](limit=feed_limit)
+            if kind == "hackernews":
+                records = feed_fetchers[kind](limit=feed_limit, deadline=time.monotonic() + source_deadline_secs)
+            else:
+                records = feed_fetchers[kind](limit=feed_limit)
             for record in records:
                 record["evidence_text"] = record.get("description", "")
                 store_job(con, root, record)
@@ -1057,7 +1094,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 continue
             raise SystemExit(f"{name}: provide urls, url_list_file, sitemap_urls, or robots_url with sitemap_fallback.")
         budget = getattr(args, "max_host_sitemap_urls", 400) if source.get("host_sitemap") else args.max_sitemap_urls
-        sitemap_urls, sitemap_blocked = walk_sitemaps(unique_urls(seeds), budget) if seeds else ([], [])
+        src_deadline = time.monotonic() + source_deadline_secs
+        sitemap_urls, sitemap_blocked = walk_sitemaps(unique_urls(seeds), budget, deadline=src_deadline) if seeds else ([], [])
         blocked.extend(sitemap_blocked)
         candidates = unique_urls(direct_urls + sitemap_candidates(sitemap_urls, source))
         if not candidates:
@@ -1076,12 +1114,34 @@ def cmd_sync(args: argparse.Namespace) -> int:
         # candidates instead of the oldest.
         take = str(source.get("take") or "head").lower()
         selected = candidates[-source_limit:] if take == "tail" and source_limit > 0 else candidates[:source_limit]
-        for url in selected:
+        # Fetch the selected pages concurrently under the source deadline:
+        # sequential fetches at up to 25s each are what let one slow source
+        # eat the entire sync window. Results are stored in candidate order.
+        def _fetch_page(u: str) -> tuple[str, str] | FetchBlocked:
             try:
-                raw, final_url = fetch(url)
+                return fetch(u)
             except FetchBlocked as exc:
-                print(f"skip: {exc}", file=sys.stderr)
+                return exc
+
+        page_results: dict[str, tuple[str, str] | FetchBlocked] = {}
+        if selected:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                futures = {pool.submit(_fetch_page, u): u for u in selected}
+                try:
+                    for fut in concurrent.futures.as_completed(futures, timeout=max(1.0, src_deadline - time.monotonic())):
+                        page_results[futures[fut]] = fut.result()
+                except concurrent.futures.TimeoutError:
+                    print(f"{name}: source deadline ({source_deadline_secs}s) reached during page fetch; keeping partial capture.", file=sys.stderr)
+                for fut in futures:
+                    fut.cancel()
+        for url in selected:
+            res = page_results.get(url)
+            if res is None:
                 continue
+            if isinstance(res, FetchBlocked):
+                print(f"skip: {res}", file=sys.stderr)
+                continue
+            raw, final_url = res
             if not raw:
                 print(f"skip: {url}: HTTP 404; no evidence captured", file=sys.stderr)
                 continue
@@ -1094,8 +1154,18 @@ def cmd_sync(args: argparse.Namespace) -> int:
     ats_targets = load_ats_targets(cfg, cfg_path)
     max_boards = getattr(args, "ats_max_boards", 0) or 0
     ats_timeout = getattr(args, "ats_timeout", 15) or 15
+    ats_deadline_secs = getattr(args, "ats_deadline", 240) or 240
+    ats_deadline = time.monotonic() + ats_deadline_secs
+    # Rotate the starting board daily so a deadline-truncated ATS phase does
+    # not starve the same tail boards on every run.
+    if len(ats_targets) > 1:
+        rot = date.today().toordinal() % len(ats_targets)
+        ats_targets = ats_targets[rot:] + ats_targets[:rot]
     boards_seen = 0
     for target in ats_targets:
+        if time.monotonic() > ats_deadline:
+            print(f"ats: phase deadline ({ats_deadline_secs}s) reached; {len(ats_targets) - boards_seen} board(s) deferred to next run.", file=sys.stderr)
+            break
         if max_boards and boards_seen >= max_boards:
             print(f"ats: board cap reached ({max_boards}); {len(ats_targets) - boards_seen} board(s) deferred.", file=sys.stderr)
             break
@@ -1327,7 +1397,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--config", default="config/targets.json", help="private runtime config path")
     sub = p.add_subparsers(dest="command", required=True)
     init = sub.add_parser("init"); init.add_argument("--force", action="store_true"); init.set_defaults(func=cmd_init)
-    sync = sub.add_parser("sync"); sync.add_argument("--limit", type=int, default=25); sync.add_argument("--max-sitemap-urls", type=int, default=5000); sync.add_argument("--max-host-sitemap-urls", type=int, default=400); sync.add_argument("--ats-timeout", type=int, default=15, help="seconds per ATS board request"); sync.add_argument("--ats-max-boards", type=int, default=0, help="cap ATS boards per run; 0 = all"); sync.set_defaults(func=cmd_sync)
+    sync = sub.add_parser("sync"); sync.add_argument("--limit", type=int, default=25); sync.add_argument("--max-sitemap-urls", type=int, default=5000); sync.add_argument("--max-host-sitemap-urls", type=int, default=400); sync.add_argument("--ats-timeout", type=int, default=15, help="seconds per ATS board request"); sync.add_argument("--ats-max-boards", type=int, default=0, help="cap ATS boards per run; 0 = all"); sync.add_argument("--source-deadline", type=int, default=120, help="wall-clock seconds per source (feeds and sitemap crawls) before moving on with partial capture"); sync.add_argument("--ats-deadline", type=int, default=240, help="wall-clock seconds for the whole ATS phase before deferring remaining boards"); sync.set_defaults(func=cmd_sync)
     jobs = sub.add_parser("jobs"); jobs.add_argument("--classification"); jobs.add_argument("--company"); jobs.add_argument("--limit", type=int, default=50); jobs.set_defaults(func=cmd_jobs)
     stage = sub.add_parser("stage"); stage.add_argument("url"); stage.add_argument("--note"); stage.set_defaults(func=cmd_stage)
     track = sub.add_parser("track"); track.add_argument("url"); track.add_argument("state"); track.add_argument("--note"); track.set_defaults(func=cmd_track)
