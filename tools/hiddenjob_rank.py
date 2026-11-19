@@ -24,6 +24,7 @@ import json
 import re
 import sqlite3
 import sys
+from datetime import date, datetime
 from pathlib import Path
 
 LEDGER = Path(__file__).parents[1] / "ledger" / "hiddenjob.sqlite3"
@@ -134,6 +135,39 @@ LOCATION_NEGATIVE = [r"\b(london|berlin|toronto|dublin|sydney|singapore|tokyo)\b
 ROLE_FIT_MIN = 18   # must match a role family in the title — location alone is not enough
 ACTIONABLE_MIN = 20  # total score floor for the actionable tier
 
+# Low-competition signal (added 2026-11-18, from the r/interviews tactic Barklee
+# adopted: prioritize postings with very few applicants). These sources do not
+# expose applicant counts, so posting age is the proxy: a posting in its first
+# days has a fraction of the applicants of a weeks-old one — and this tool's
+# whole premise is low-visibility channels. The boost feeds the total-score
+# floor and the sort order only; the role-fit gate above stays mandatory, so a
+# fresh but irrelevant posting still cannot become actionable.
+FRESH_BOOST = [(3, 12), (7, 8), (14, 4)]  # (max age in days, points), first match wins
+
+def posting_age_days(date_posted, today=None):
+    """Whole days between the posting date and today; None if unparseable."""
+    if not date_posted:
+        return None
+    s = str(date_posted).strip()
+    try:
+        posted = date.fromisoformat(s[:10])
+    except ValueError:
+        try:
+            posted = datetime.fromtimestamp(float(s)).date()
+        except (ValueError, OverflowError, OSError):
+            return None
+    return ((today or date.today()) - posted).days
+
+def freshness_boost(date_posted, today=None):
+    """(points, age_days) for the low-competition freshness signal."""
+    age = posting_age_days(date_posted, today)
+    if age is None or age < 0:
+        return 0, age
+    for max_days, pts in FRESH_BOOST:
+        if age <= max_days:
+            return pts, age
+    return 0, age
+
 LOCATION_KEYS = {"location", "locationname", "addresslocality", "addressregion",
                  "addresscountry", "workplacetype", "workplace", "office", "offices"}
 
@@ -154,7 +188,7 @@ def extract_location_context(raw):
     walk(raw)
     return " ".join(bits).lower()
 
-def classify(title, company, description, loc_text="", classification=""):
+def classify(title, company, description, loc_text="", classification="", date_posted=""):
     t = f"{title}".lower()
     d = f"{description or ''}".lower()[:8000]
     # normalize unicode hyphens/dashes so on-site / in-office patterns match
@@ -203,7 +237,9 @@ def classify(title, company, description, loc_text="", classification=""):
     for pat in LOCATION_NEGATIVE:
         if re.search(pat, text):
             loc_pts -= 20
-    total = role_fit + neg + skill + loc_pts
+    fresh_pts, fresh_days = freshness_boost(date_posted)
+    total = role_fit + neg + skill + loc_pts + fresh_pts
+    fresh_suffix = ";low-competition-fresh" if fresh_pts else ""
     watch_flags = []
     for pat, name in WATCH_PATTERNS:
         hay = loc if name == "non-us-metro" else text
@@ -222,17 +258,19 @@ def classify(title, company, description, loc_text="", classification=""):
     # application before staging; never apply to the notice text itself.
     if is_notice:
         return {"tier": "compliance-lead", "score": total, "role_fit": role_fit,
-                "reason": "visa-notice-lead" + (";" + ";".join(watch_flags) if watch_flags else "")}
+                "fresh_days": fresh_days,
+                "reason": "visa-notice-lead" + (";" + ";".join(watch_flags) if watch_flags else "") + fresh_suffix}
     # Qualification gates: role fit in the title is mandatory for actionable.
     if role_fit < ROLE_FIT_MIN:
         return {"tier": "watch" if (watch_flags or total >= ACTIONABLE_MIN) else "excluded",
-                "score": total, "role_fit": role_fit,
-                "reason": "no-role-fit-in-title" + (";" + ";".join(watch_flags) if watch_flags else "")}
+                "score": total, "role_fit": role_fit, "fresh_days": fresh_days,
+                "reason": "no-role-fit-in-title" + (";" + ";".join(watch_flags) if watch_flags else "") + fresh_suffix}
     if total < ACTIONABLE_MIN:
-        return {"tier": "watch", "score": total, "role_fit": role_fit,
-                "reason": "below-actionable-floor" + (";" + ";".join(watch_flags) if watch_flags else "")}
+        return {"tier": "watch", "score": total, "role_fit": role_fit, "fresh_days": fresh_days,
+                "reason": "below-actionable-floor" + (";" + ";".join(watch_flags) if watch_flags else "") + fresh_suffix}
     return {"tier": "actionable" if not watch_flags else "watch", "score": total,
-            "role_fit": role_fit, "reason": ";".join(watch_flags) if watch_flags else "qualified"}
+            "role_fit": role_fit, "fresh_days": fresh_days,
+            "reason": (";".join(watch_flags) if watch_flags else "qualified") + fresh_suffix}
 
 def main():
     con = sqlite3.connect(LEDGER)
@@ -256,12 +294,13 @@ def main():
                         loc_ctx = extract_location_context(raw)
                 except Exception:
                     pass
-        c = classify(r["title"], r["company"], desc, loc_ctx, r["classification"])
-        if c["tier"] == "excluded" and c["reason"] == "no-role-fit-in-title" and c["score"] < ACTIONABLE_MIN:
+        c = classify(r["title"], r["company"], desc, loc_ctx, r["classification"], r["date_posted"])
+        if c["tier"] == "excluded" and c["reason"].startswith("no-role-fit-in-title") and c["score"] < ACTIONABLE_MIN:
             continue  # drop pure noise; keep watch/excluded-with-signal visible below threshold cut
         out.append({"tier": c["tier"], "score": c["score"], "role_fit": c["role_fit"],
                     "url": r["url"], "company": r["company"], "title": r["title"],
                     "source": r["source"], "date_posted": r["date_posted"],
+                    "fresh_days": c.get("fresh_days"),
                     "classification": r["classification"], "reason": c["reason"]})
     out.sort(key=lambda x: ({"actionable": 0, "compliance-lead": 1, "watch": 2,
                              "excluded": 3}[x["tier"]], -x["score"]))

@@ -261,6 +261,33 @@ class RankerGateTests(unittest.TestCase):
                       "jobs.now", classification="perm-like"),
             "compliance-lead")
 
+    def test_fresh_posting_gets_low_competition_boost(self):
+        # Low-competition signal (2026-11-18): a posting from today scores
+        # higher than the identical posting from 60 days ago, and is flagged.
+        from datetime import date, timedelta
+        today = date.today().isoformat()
+        old = (date.today() - timedelta(days=60)).isoformat()
+        fresh = ranker.classify("Support Engineer", "Acme", "", "", "unclassified", today)
+        stale = ranker.classify("Support Engineer", "Acme", "", "", "unclassified", old)
+        self.assertGreater(fresh["score"], stale["score"])
+        self.assertIn("low-competition-fresh", fresh["reason"])
+        self.assertNotIn("low-competition-fresh", stale["reason"])
+        self.assertEqual(fresh["fresh_days"], 0)
+        self.assertEqual(stale["fresh_days"], 60)
+
+    def test_freshness_never_overrides_role_fit_gate(self):
+        # A brand-new posting with no role family in the title must not
+        # become actionable on freshness alone.
+        from datetime import date
+        c = ranker.classify("Underwater Basket Weaver", "Acme", "", "",
+                            "unclassified", date.today().isoformat())
+        self.assertNotEqual(c["tier"], "actionable")
+
+    def test_unparseable_date_posted_is_neutral(self):
+        c = ranker.classify("Support Engineer", "Acme", "", "", "unclassified", "not-a-date")
+        self.assertIsNone(c["fresh_days"])
+        self.assertNotIn("low-competition-fresh", c["reason"])
+
     def test_lca_and_recruitment_notice_also_surfaced(self):
         self.assertEqual(
             self.tier("Software Engineer", "jobs.now", classification="lca-like"),
