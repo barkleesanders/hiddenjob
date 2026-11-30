@@ -23,6 +23,19 @@ Find postings that a person might otherwise miss because of sitemap structure, o
 
 For repeatable processing, use `python3 hiddenjob.py apply-staged --limit N` only after the user has reviewed and staged each record. It runs the same prefill-by-default adapter and does not broaden submission authority.
 
+## Coverage: a run that cannot see must say so (2026-11-29)
+
+The Nov 2026 failure: every fetch in `hiddenjob.py` went direct-only, this VM's direct egress timed out on all external hosts for weeks, and each daily run read the frozen ledger as "no new postings" — the pipeline was blind and silent at the same time. Two mechanisms now make that failure class impossible to repeat quietly:
+
+- **Resilient fetch.** All HTTP goes through `urlopen_resilient()`: direct first, and on a *transport* failure (timeout, URLError, connection error) one retry through the local resilient-egress proxy (`HIDDENJOB_PROXY`, default `http://127.0.0.1:8899`). HTTP responses and HTTPError are never retried — a real 404/403 is a measurement, not a transport failure. Localhost targets (the USAJOBS shim) never proxy.
+- **Coverage accounting + blind gate.** `cmd_sync` counts every source attempt as measured / failed / skipped and ends with a `COVERAGE:` line plus `last-sync-coverage.json` in the data root. A run is **blind** when failures outnumber measured sources. `hiddenjob.py report` surfaces `sync_coverage` and a warning when the last sync was blind.
+
+Rules that follow, for any consumer of this tool's output:
+
+- A blind run's absence findings are **void**. Never report "no new postings", "no newly actionable", or any zero from a blind run — report the blindness itself, as an alert, in the same run.
+- Error/coverage gates evaluate **before** any healthy/no-change classification. Silence is only ever the output of a measured run.
+- Regression tests live in `tests/test_hiddenjob.py` (`BlindRunGateTests`): all-sources-fail marks the run blind, transport failure falls back to the proxy, HTTP errors do not retry. Run the suite after touching fetch or sync code.
+
 ## Visa-related wording
 
 The classifier labels wording as `perm-like`, `lca-like`, or `recruitment-notice-like`; it does not decide an employer's immigration practice or legal compliance. An LCA notice can describe a position already being filled and is not automatically an open role. Review the actual posting and application instructions.

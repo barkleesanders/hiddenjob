@@ -654,3 +654,42 @@ class AtsAdapterTests(unittest.TestCase):
     def test_unsupported_kind_still_refused(self):
         with self.assertRaises(hiddenjob.FetchBlocked):
             hiddenjob.ats_board_postings("notarealats", "x", "")
+
+
+class BlindRunGateTests(unittest.TestCase):
+    """Regression tests for the Nov 2026 blindness incident: the sync ran
+    for weeks with every source timing out and the frozen ledger was read
+    downstream as 'no new postings'. A run that cannot see must say so."""
+
+    def test_sync_marks_run_blind_when_all_sources_fail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); (root / "config").mkdir(); config = root / "config" / "targets.json"
+            config.write_text(json.dumps({"data_dir": "ledger", "sources": [
+                {"name": "dead", "urls": ["https://example.test/jobs/1", "https://example.test/jobs/2"]},
+            ]}))
+            args = argparse.Namespace(config=str(config), limit=10, max_sitemap_urls=10)
+            with mock.patch.object(hiddenjob, "fetch", side_effect=hiddenjob.FetchBlocked("timed out")):
+                self.assertEqual(hiddenjob.cmd_sync(args), 0)
+            coverage = json.loads((root / "ledger" / "last-sync-coverage.json").read_text())
+            self.assertTrue(coverage["blind"])
+            self.assertEqual(coverage["measured"], 0)
+            self.assertGreaterEqual(coverage["failed"], 1)
+
+    def test_urlopen_resilient_falls_back_to_proxy_on_transport_failure(self):
+        req = urllib.request.Request("https://boards-api.greenhouse.io/v1/boards/x/jobs")
+        sentinel = object()
+        fake_opener = mock.Mock()
+        fake_opener.open.return_value = sentinel
+        with mock.patch.object(hiddenjob.urllib.request, "urlopen", side_effect=urllib.error.URLError("timed out")), \
+             mock.patch.object(hiddenjob, "_proxy_opener", fake_opener):
+            self.assertIs(hiddenjob.urlopen_resilient(req, 5), sentinel)
+
+    def test_urlopen_resilient_does_not_retry_http_errors(self):
+        req = urllib.request.Request("https://example.test/jobs/1")
+        fake_opener = mock.Mock()
+        with mock.patch.object(hiddenjob.urllib.request, "urlopen",
+                               side_effect=urllib.error.HTTPError(req.full_url, 404, "not found", None, None)), \
+             mock.patch.object(hiddenjob, "_proxy_opener", fake_opener):
+            with self.assertRaises(urllib.error.HTTPError):
+                hiddenjob.urlopen_resilient(req, 5)
+        fake_opener.open.assert_not_called()

@@ -87,10 +87,41 @@ def is_challenge_page(lower_body: str) -> bool:
             "cf-chl-" in lower_body or ("hcaptcha" in lower_body and "challenge" in lower_body))
 
 
+RESILIENT_PROXY = os.environ.get("HIDDENJOB_PROXY", "http://127.0.0.1:8899")
+_proxy_opener: urllib.request.OpenerDirector | None = None
+
+
+def urlopen_resilient(req: urllib.request.Request, timeout: int):
+    """Open a request directly; on a transport failure, retry once through
+    the local resilient-egress proxy (127.0.0.1:8899).
+
+    Why: this VM's direct egress intermittently times out on every external
+    host for days at a time (Oct-Nov 2026). Every fetch in this module used
+    to go direct-only, so during those windows the sync captured nothing
+    while the report layer read the frozen ledger as "no new postings" —
+    the pipeline ran blind for weeks. HTTP responses (including HTTPError)
+    behave exactly as before; only transport failures retry, and localhost
+    targets (the USAJOBS shim) never go through the proxy.
+    """
+    global _proxy_opener
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
+        host = urllib.parse.urlparse(req.full_url).hostname or ""
+        if host in ("127.0.0.1", "localhost"):
+            raise
+        if _proxy_opener is None:
+            _proxy_opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": RESILIENT_PROXY, "https": RESILIENT_PROXY}))
+        return _proxy_opener.open(req, timeout=timeout)
+
+
 def fetch(url: str, timeout: int = 25) -> tuple[str, str]:
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html,application/xml;q=0.9,*/*;q=0.8"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with urlopen_resilient(req, timeout) as response:
             body = response.read().decode("utf-8", "replace")
             status, final_url = response.status, response.geturl()
     except urllib.error.HTTPError as exc:
@@ -110,7 +141,7 @@ def fetch(url: str, timeout: int = 25) -> tuple[str, str]:
 def fetch_json(url: str, timeout: int = 25, user_agent: str | None = None) -> object:
     req = urllib.request.Request(url, headers={"User-Agent": user_agent or UA, "Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with urlopen_resilient(req, timeout) as response:
             if response.status != 200:
                 raise FetchBlocked(f"{url}: HTTP {response.status}")
             return json.loads(response.read().decode("utf-8", "replace"))
@@ -339,7 +370,7 @@ def usajobs_site_jobs(limit: int = 50, timeout: int = 25, keyword: str = "") -> 
         req = urllib.request.Request(USAJOBS_SITE_URL, data=body,
                                      headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
+            with urlopen_resilient(req, timeout) as response:
                 if response.status != 200:
                     raise FetchBlocked(f"usajobs-site: HTTP {response.status}")
                 data = json.loads(response.read().decode("utf-8", "replace"))
@@ -424,7 +455,7 @@ def usajobs_historic_jobs(limit: int = 200, timeout: int = 30,
         f"{USAJOBS_HISTORIC_URL}?{query}",
         headers={"Accept": "application/json", "User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with urlopen_resilient(req, timeout) as response:
             if response.status != 200:
                 raise FetchBlocked(f"usajobs-historic: HTTP {response.status}")
             raw = response.read().decode("utf-8", "replace")
@@ -537,7 +568,7 @@ def usajobs_jobs(limit: int = 50, timeout: int = 25, api_key: str = "", keyword:
             "Accept": "application/json",
         })
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with urlopen_resilient(req, timeout) as response:
             if response.status != 200:
                 raise FetchBlocked(f"usajobs: HTTP {response.status}")
             data = json.loads(response.read().decode("utf-8", "replace"))
@@ -1012,6 +1043,12 @@ def cmd_sync(args: argparse.Namespace) -> int:
     root = data_root(cfg, cfg_path)
     con = database(root)
     sources = list(cfg["sources"]) + host_sources(cfg)
+    # Coverage accounting (added 2026-11-29): every source attempt lands in
+    # exactly one bucket. A run where failures outnumber measured sources is
+    # BLIND — its ledger is stale and any "nothing new" conclusion drawn
+    # from it is void. Before this existed, weeks of egress timeouts were
+    # reported downstream as a quiet, healthy "no new postings".
+    cov = {"measured": 0, "failed": 0, "skipped": 0}
     # Cheap API feeds run before the expensive sitemap crawls, and every
     # phase carries a wall-clock deadline: on Nov 17-18, 2026 the jobs.now
     # crawl (first in config order, count-bounded only) consumed the whole
@@ -1037,10 +1074,19 @@ def cmd_sync(args: argparse.Namespace) -> int:
         kind = str(source.get("kind") or "")
         if kind in feed_fetchers:
             feed_limit = int(source.get("limit") or args.limit or 50)
-            if kind == "hackernews":
-                records = feed_fetchers[kind](limit=feed_limit, deadline=time.monotonic() + source_deadline_secs)
+            try:
+                if kind == "hackernews":
+                    records = feed_fetchers[kind](limit=feed_limit, deadline=time.monotonic() + source_deadline_secs)
+                else:
+                    records = feed_fetchers[kind](limit=feed_limit)
+            except FetchBlocked as exc:
+                print(f"{name}: feed unreachable: {exc}", file=sys.stderr)
+                cov["failed"] += 1
+                continue
+            if records:
+                cov["measured"] += 1
             else:
-                records = feed_fetchers[kind](limit=feed_limit)
+                cov["failed"] += 1
             for record in records:
                 record["evidence_text"] = record.get("description", "")
                 store_job(con, root, record)
@@ -1054,6 +1100,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
             api_key = os.environ.get(env_name, "")
             if not api_key:
                 print(f"{name}: no USAJOBS API key in ${env_name}; skipping source, preserving existing rows.", file=sys.stderr)
+                cov["skipped"] += 1
                 continue
             uj_limit = int(source.get("limit") or args.limit or 50)
             records = usajobs_jobs(limit=uj_limit, api_key=api_key, keyword=str(source.get("keyword") or ""))
@@ -1062,6 +1109,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 store_job(con, root, record)
             con.commit()
             print(f"{name}: api=usajobs, captured={len(records)}")
+            cov["measured" if records else "failed"] += 1
             continue
         if kind == "usajobs_historic":
             # Keyless: data.usajobs.gov/api/historicjoa needs no API key.
@@ -1075,6 +1123,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 store_job(con, root, record)
             con.commit()
             print(f"{name}: api=usajobs_historic, captured={len(records)}")
+            cov["measured" if records else "failed"] += 1
             continue
         direct_urls = source_direct_urls(source, cfg_path)
         seeds = source_sitemap_seeds(source, cfg_path)
@@ -1091,6 +1140,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         if not direct_urls and not seeds:
             if blocked:
                 print(f"{name}: all seeds blocked ({'; '.join(blocked)}); skipping source, preserving existing rows.", file=sys.stderr)
+                cov["failed"] += 1
                 continue
             raise SystemExit(f"{name}: provide urls, url_list_file, sitemap_urls, or robots_url with sitemap_fallback.")
         budget = getattr(args, "max_host_sitemap_urls", 400) if source.get("host_sitemap") else args.max_sitemap_urls
@@ -1151,6 +1201,12 @@ def cmd_sync(args: argparse.Namespace) -> int:
             fetched += 1
         con.commit()
         print(f"{name}: declared_urls={len(sitemap_urls)}, direct_urls={len(direct_urls)}, candidates={len(candidates)}, captured={fetched}, blocked_maps={len(blocked)}, truncated={len(candidates) > source_limit}")
+        if fetched > 0:
+            cov["measured"] += 1
+        elif candidates:
+            cov["failed"] += 1
+        else:
+            cov["skipped"] += 1
     ats_targets = load_ats_targets(cfg, cfg_path)
     max_boards = getattr(args, "ats_max_boards", 0) or 0
     ats_timeout = getattr(args, "ats_timeout", 15) or 15
@@ -1183,6 +1239,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
             postings = ats_board_postings(kind, board, company, timeout=ats_timeout)
         except FetchBlocked as exc:
             print(f"{label}: skipped: {exc}", file=sys.stderr)
+            cov["failed"] += 1
             continue
         captured = 0
         try:
@@ -1197,6 +1254,19 @@ def cmd_sync(args: argparse.Namespace) -> int:
             captured += 1
         con.commit()
         print(f"{label} ({company or 'unknown company'}): board_postings={len(postings)}, captured={captured}, truncated={len(postings) > target_limit}")
+        cov["measured"] += 1
+    attempted = cov["measured"] + cov["failed"]
+    blind = cov["failed"] > 0 and (cov["measured"] == 0 or cov["failed"] > cov["measured"])
+    print(f"COVERAGE: measured={cov['measured']} failed={cov['failed']} skipped={cov['skipped']} blind={blind}")
+    if blind:
+        print(f"COVERAGE-BLIND: {cov['failed']} of {attempted} attempted sources unreachable; "
+              "absence findings from this run are VOID.", file=sys.stderr)
+    try:
+        (Path(root) / "last-sync-coverage.json").write_text(json.dumps({
+            "measured": cov["measured"], "failed": cov["failed"], "skipped": cov["skipped"],
+            "blind": blind, "ran_at": datetime.now(UTC).isoformat()}), encoding="utf-8")
+    except OSError as exc:
+        print(f"coverage: could not write state file: {exc}", file=sys.stderr)
     return 0
 
 
@@ -1382,13 +1452,22 @@ def cmd_complaint_list(args: argparse.Namespace) -> int:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    con, _ = with_db(args)
+    con, root = with_db(args)
+    coverage = None
+    try:
+        coverage = json.loads((Path(root) / "last-sync-coverage.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        coverage = None
     out = {
+        "sync_coverage": coverage,
         "jobs_by_classification": rows(con, "SELECT classification,count(*) AS count FROM jobs WHERE live=1 GROUP BY classification ORDER BY count DESC"),
         "application_states": rows(con, "SELECT state,count(*) AS count FROM applications GROUP BY state ORDER BY count DESC"),
         "complaint_cases": rows(con, "SELECT agency,state,count(*) AS count FROM complaints GROUP BY agency,state ORDER BY agency,state"),
         "notice": "Records are local. Complaint cases remain drafts until the person filing submits through the official agency process.",
     }
+    if coverage and coverage.get("blind"):
+        out["warning"] = ("LAST SYNC WAS BLIND — most sources were unreachable, so the counts above "
+                          "reflect a stale ledger. Absence findings from that run are void.")
     print(json.dumps(out, indent=2)); return 0
 
 
