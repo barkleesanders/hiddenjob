@@ -89,6 +89,15 @@ def is_challenge_page(lower_body: str) -> bool:
 
 RESILIENT_PROXY = os.environ.get("HIDDENJOB_PROXY", "http://127.0.0.1:8899")
 _proxy_opener: urllib.request.OpenerDirector | None = None
+_direct_down = False
+
+
+def _get_proxy_opener() -> urllib.request.OpenerDirector:
+    global _proxy_opener
+    if _proxy_opener is None:
+        _proxy_opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": RESILIENT_PROXY, "https": RESILIENT_PROXY}))
+    return _proxy_opener
 
 
 def urlopen_resilient(req: urllib.request.Request, timeout: int):
@@ -102,20 +111,29 @@ def urlopen_resilient(req: urllib.request.Request, timeout: int):
     the pipeline ran blind for weeks. HTTP responses (including HTTPError)
     behave exactly as before; only transport failures retry, and localhost
     targets (the USAJOBS shim) never go through the proxy.
+
+    Circuit breaker (2026-11-30): direct-first per request meant every
+    board in an outage window burned a full timeout before falling back,
+    so the 2026-11-30 morning run exhausted its ATS phase deadline on
+    timeouts and deferred 41 boards — blind again despite the fallback
+    existing. Once any direct attempt fails on transport in this process,
+    the direct route is marked down and every later external request in
+    the run goes proxy-first. A healthy direct route is unaffected: the
+    flag is only set by an observed failure, never by a timer.
     """
-    global _proxy_opener
+    global _direct_down
+    host = urllib.parse.urlparse(req.full_url).hostname or ""
+    if host in ("127.0.0.1", "localhost"):
+        return urllib.request.urlopen(req, timeout=timeout)
+    if _direct_down:
+        return _get_proxy_opener().open(req, timeout=timeout)
     try:
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError:
         raise
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
-        host = urllib.parse.urlparse(req.full_url).hostname or ""
-        if host in ("127.0.0.1", "localhost"):
-            raise
-        if _proxy_opener is None:
-            _proxy_opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": RESILIENT_PROXY, "https": RESILIENT_PROXY}))
-        return _proxy_opener.open(req, timeout=timeout)
+        _direct_down = True
+        return _get_proxy_opener().open(req, timeout=timeout)
 
 
 def fetch(url: str, timeout: int = 25) -> tuple[str, str]:

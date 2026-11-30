@@ -661,6 +661,12 @@ class BlindRunGateTests(unittest.TestCase):
     for weeks with every source timing out and the frozen ledger was read
     downstream as 'no new postings'. A run that cannot see must say so."""
 
+    def setUp(self):
+        hiddenjob._direct_down = False
+
+    def tearDown(self):
+        hiddenjob._direct_down = False
+
     def test_sync_marks_run_blind_when_all_sources_fail(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp); (root / "config").mkdir(); config = root / "config" / "targets.json"
@@ -692,4 +698,35 @@ class BlindRunGateTests(unittest.TestCase):
              mock.patch.object(hiddenjob, "_proxy_opener", fake_opener):
             with self.assertRaises(urllib.error.HTTPError):
                 hiddenjob.urlopen_resilient(req, 5)
+        fake_opener.open.assert_not_called()
+
+    def test_circuit_breaker_sends_later_requests_proxy_first(self):
+        """2026-11-30 regression: direct-first per request burned a full
+        timeout per board during an egress outage, exhausting the ATS
+        phase deadline (41 boards deferred, run blind). After the first
+        observed transport failure, later external requests must skip
+        the direct route entirely."""
+        sentinel = object()
+        fake_opener = mock.Mock()
+        fake_opener.open.return_value = sentinel
+        direct = mock.Mock(side_effect=urllib.error.URLError("timed out"))
+        with mock.patch.object(hiddenjob.urllib.request, "urlopen", direct), \
+             mock.patch.object(hiddenjob, "_proxy_opener", fake_opener):
+            req1 = urllib.request.Request("https://boards-api.greenhouse.io/v1/boards/a/jobs")
+            self.assertIs(hiddenjob.urlopen_resilient(req1, 5), sentinel)
+            self.assertTrue(hiddenjob._direct_down)
+            self.assertEqual(direct.call_count, 1)
+            req2 = urllib.request.Request("https://boards-api.greenhouse.io/v1/boards/b/jobs")
+            self.assertIs(hiddenjob.urlopen_resilient(req2, 5), sentinel)
+            self.assertEqual(direct.call_count, 1)
+
+    def test_circuit_breaker_never_proxies_localhost(self):
+        sentinel = object()
+        fake_opener = mock.Mock()
+        hiddenjob._direct_down = True
+        with mock.patch.object(hiddenjob.urllib.request, "urlopen", return_value=sentinel) as direct, \
+             mock.patch.object(hiddenjob, "_proxy_opener", fake_opener):
+            req = urllib.request.Request("http://127.0.0.1:18711/api/jobs")
+            self.assertIs(hiddenjob.urlopen_resilient(req, 5), sentinel)
+            direct.assert_called_once()
         fake_opener.open.assert_not_called()
