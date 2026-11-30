@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """hiddenjob MCP server — stdio transport, zero runtime dependencies.
 
-Exposes Barklee's hiddenjob auto-apply pipeline (~/workspace/hiddenjob) as
+Exposes the applicant's hiddenjob auto-apply pipeline (~/workspace/hiddenjob) as
 Model Context Protocol tools so any MCP-capable agent (Claude Code, ChatGPT,
 Codex, …) can drive it: read pipeline stats, list ranked roles, stage roles,
 and record submissions — with every standing guardrail enforced server-side.
@@ -59,7 +59,7 @@ from tools.hiddenjob_rank import (  # noqa: E402
 )
 
 # The ranker lists its Spanish-fluency patterns first in HARD_EXCLUDE
-# (marked "Spanish fluency (Barklee is not fluent — 2026-09-25)").
+# (marked "Spanish fluency (the applicant is not fluent — 2026-09-25)").
 SPANISH_PATTERNS = HARD_EXCLUDE[:6]
 
 VALID_PREFILL_FROM = {"staged", "drafted"}
@@ -176,7 +176,7 @@ def app_row(con: sqlite3.Connection, url: str):
 
 def spanish_block(title: str, description: str) -> str | None:
     """Return the matching Spanish pattern, or None. Standing rule: never apply
-    to bilingual-Spanish-required roles (Barklee is not fluent)."""
+    to bilingual-Spanish-required roles (the applicant is not fluent)."""
     text = f"{title} {description or ''}".lower()[:8000]
     text = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2212]", "-", text)
     for pat in SPANISH_PATTERNS:
@@ -369,7 +369,7 @@ def tool_submit_application(con: sqlite3.Connection, args: dict) -> dict:
             f"Submission refused: duplicate of already-submitted record "
             f"({dup['match_type']}: {dup['job_url']})."
         )
-    # Gate 4: Spanish-fluency exclusion (Barklee is not fluent).
+    # Gate 4: Spanish-fluency exclusion (the applicant is not fluent).
     desc, _ = load_description(job["evidence_path"])
     hit = spanish_block(job["title"], desc)
     if hit:
@@ -513,13 +513,13 @@ TOOLS = [
             "submitted without it; "
             "(3) duplicate-sent check (exact URL and company+title) refuses "
             "re-submission; "
-            "(4) bilingual-Spanish-required roles are refused (Barklee is not "
+            "(4) bilingual-Spanish-required roles are refused (the applicant is not "
             "fluent); "
             "(5) daily submission cap enforced (default 10/day). "
             "All answers submitted externally must be truthful: never invent "
-            "education, experience, dates, or credentials. Barklee attended "
-            "Onondaga Community College with NO degree — answer degree questions "
-            "as 'Other / some college, no degree'."
+            "education, experience, dates, or credentials. The applicant attended "
+            "the college recorded in their private profile and holds NO degree — "
+            "answer degree questions as 'Other / some college, no degree'."
         ),
         "inputSchema": {
             "type": "object",

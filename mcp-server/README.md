@@ -67,7 +67,7 @@ here. Recording requires **all** of:
 3. **Duplicate-sent check** — exact URL and company+title fuzzy match against
    already-submitted records; re-submission is refused.
 4. **Spanish-fluency exclusion** — postings matching the bilingual/Spanish-
-   required patterns are refused (Barklee is not fluent in Spanish).
+   required patterns are refused (the applicant is not fluent in Spanish).
 5. **Daily submission cap** — default 10/day (`HIDDENJOB_MAX_DAILY_SUBMITS`).
 
 Additional standing rules the calling agent must follow (documented in the
@@ -75,7 +75,7 @@ tool schema so the model sees them):
 
 - Truthful answers only — never invent education, experience, dates, or
   credentials.
-- Barklee attended Onondaga Community College with **no degree** — answer
+- The applicant attended the college recorded in their private profile, with **no degree** — answer
   degree questions as "Other / some college, no degree".
 - A compliance-lead notice is **not** an open application: resolve it to a
   live employer/ATS application before staging; never apply to the notice

@@ -720,6 +720,17 @@ class BlindRunGateTests(unittest.TestCase):
             self.assertIs(hiddenjob.urlopen_resilient(req2, 5), sentinel)
             self.assertEqual(direct.call_count, 1)
 
+    def test_init_scaffolds_ats_targets_file(self):
+        """2026-11-30 public-clone check: init wrote targets.json (which
+        enables the ATS phase) but not the hiddenjobs-targets.json registry
+        it points at, so every fresh-clone sync warned and skipped ATS."""
+        with tempfile.TemporaryDirectory() as temp:
+            cfg = Path(temp) / "config" / "targets.json"
+            args = argparse.Namespace(config=str(cfg), force=False)
+            self.assertEqual(hiddenjob.cmd_init(args), 0)
+            self.assertTrue(cfg.exists())
+            self.assertTrue((Path(temp) / "config" / "hiddenjobs-targets.json").exists())
+
     def test_circuit_breaker_never_proxies_localhost(self):
         sentinel = object()
         fake_opener = mock.Mock()

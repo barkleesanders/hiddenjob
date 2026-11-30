@@ -1052,6 +1052,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(example.read_text())
     print(f"Created {destination}. Review it before running a sync.")
+    # The example config enables the ATS phase via ats_targets_file, whose
+    # registry is a separate gitignored file. Scaffold it too, or every
+    # fresh-clone sync warns "ATS targets file not found" and silently
+    # skips the ATS boards (found by the 2026-11-30 public-clone check).
+    ats_example = Path(__file__).parent / "config" / "hiddenjobs-targets.example.json"
+    ats_destination = destination.parent / "hiddenjobs-targets.json"
+    if ats_example.exists() and not ats_destination.exists():
+        ats_destination.write_text(ats_example.read_text())
+        print(f"Created {ats_destination} from the public starter registry.")
     return 0
 
 

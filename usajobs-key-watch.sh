@@ -5,8 +5,8 @@
 # On a new key: updates ONLY the USAJOBS_API_KEY line in hiddenjob-env (never
 # overwrites the file), live-tests it, and reports. Silent when nothing new.
 # Migrated 2026-10-01 from Mac-mini SSH gog to the VM-native gmail-throttled
-# connector wrapper (Barklee: all Gmail through the normal Gmail connector).
-# 2026-10-31: gog fallback re-added with Barklee's explicit approval after the
+# connector wrapper (owner directive: all Gmail through the normal Gmail connector).
+# 2026-10-31: gog fallback re-added with the owner's explicit approval after the
 # Oct 28-31 connector egress outage blinded this watch for days. The connector
 # stays PRIMARY; gog engages only when a connector read fails on transport.
 set -uo pipefail
@@ -15,6 +15,14 @@ AFTER="2026/09/27"
 ENV_FILE="$HOME/.config/hiddenjob-env"
 SEEN_FILE="$HOME/.config/usajobs-key-watch-seen"
 WATCH_LOG="$HOME/workspace/goals/usajobs-api-key-re-issue/hidden_files/watch-log.txt"
+
+# The Gmail account is personal data and is NOT hardcoded in this public
+# repo. Resolution order: $GOG_ACCOUNT, then the gitignored local file
+# ~/.config/hiddenjob-watch-account (one line, the account address).
+ACCOUNT="${GOG_ACCOUNT:-}"
+if [ -z "$ACCOUNT" ] && [ -f "$HOME/.config/hiddenjob-watch-account" ]; then
+  ACCOUNT=$(tr -d '[:space:]' < "$HOME/.config/hiddenjob-watch-account")
+fi
 
 # 2026-10-04: preserve failure evidence. An earlier connector grant flap at
 # 04:43 PDT was diagnosed only from a worker paraphrase ("check for expired
@@ -66,20 +74,20 @@ ROUTE="connector"
 
 gog_search_tids() { # $1 = gmail query; prints thread ids, one per line
   local q="$1" out
-  out=$($SSH_MINI "gog -a barkleesanders@gmail.com gmail search \"$q\" --max 10 --json" 2>/dev/null) || return 1
+  out=$($SSH_MINI "gog -a "$ACCOUNT" gmail search \"$q\" --max 10 --json" 2>/dev/null) || return 1
   [ -z "$out" ] && return 0
   printf '%s' "$out" | python3 -c "import json,sys; d=json.load(sys.stdin); print('\n'.join(t['id'] for t in d.get('threads',[]) if 'id' in t))" 2>/dev/null
 }
 
 gog_thread_msg_ids() { # $1 = thread id; prints message ids in that thread
   local tid="$1" out
-  out=$($SSH_MINI "gog -a barkleesanders@gmail.com gmail threads get \"$tid\" --json" 2>/dev/null) || return 1
+  out=$($SSH_MINI "gog -a "$ACCOUNT" gmail threads get \"$tid\" --json" 2>/dev/null) || return 1
   printf '%s' "$out" | python3 -c "import json,sys; d=json.load(sys.stdin); t=d.get('thread') or {}; print('\n'.join(m['id'] for m in t.get('messages',[]) if 'id' in m))" 2>/dev/null
 }
 
 gog_read_section() { # $1 = thread id, $2 = message id; prints that message's dump section
   local tid="$1" mid="$2" out
-  out=$($SSH_MINI "gog -a barkleesanders@gmail.com gmail threads get \"$tid\"" 2>/dev/null) || return 1
+  out=$($SSH_MINI "gog -a "$ACCOUNT" gmail threads get \"$tid\"" 2>/dev/null) || return 1
   printf '%s' "$out" | MID="$mid" python3 -c "
 import os,sys
 mid=os.environ.get('MID','')
@@ -139,7 +147,7 @@ done
 
 # shellcheck disable=SC1090
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
-UA="${USAJOBS_USER_AGENT:-barkleesanders@gmail.com}"
+UA="${USAJOBS_USER_AGENT:-$ACCOUNT}"
 
 for id in $NEW; do
   if [ "$ROUTE" = "gog" ]; then

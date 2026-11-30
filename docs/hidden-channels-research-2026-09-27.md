@@ -5,7 +5,7 @@ Deep-research report on (1) 2025–2026 Federal Register H-1B/PERM rulemaking,
 low-visibility job notices, and (3) the jobs.now methodology — with ranked
 recommendations for new hiddenjob discovery sources.
 
-**Research method:** Barklee's VM-local deepsearch stack
+**Research method:** the applicant's VM-local deepsearch stack
 (`~/workspace/skills/mini-deepsearch/SKILL.md`,
 sha256 `dae694706af4705719e72142cd4dd7ac2c54570a4f1de6077a816d8aa969b59`;
 canonical `~/workspace/skills/deepsearch/SKILL.md`,
@@ -24,7 +24,7 @@ or advocate claim.
 
 ## Executive summary
 
-- **Barklee's core instinct is correct, but the premise needs a correction.**
+- **the applicant's core instinct is correct, but the premise needs a correction.**
   No 2025–2026 Federal Register rule has yet changed *how* employers must
   advertise jobs for H-1B/PERM purposes. What exists: (a) DHS's **weighted
   H-1B selection final rule** (Dec 29, 2025) — changes the lottery to
@@ -112,7 +112,7 @@ or advocate claim.
   been comprehensively modified since 2004," cites "advancements in
   technology and changes that have altered industry practices in key areas,
   **including recruitment**," and promises "improving the minimum standards
-  for recruiting qualified U.S. workers." This is the rulemaking Barklee is
+  for recruiting qualified U.S. workers." This is the rulemaking the applicant is
   sensing — the administration *wants* to rewrite the recruitment-channel
   rules, which confirms those channels are where minimal-compliance behavior
   concentrates — but the text does not exist yet. Analysis:
@@ -139,7 +139,7 @@ or advocate claim.
 
 ### Topic 1 bottom line
 
-Barklee's "reverse-engineer the improvements" strategy is sound in spirit —
+the applicant's "reverse-engineer the improvements" strategy is sound in spirit —
 the pending PERM NPRM's target list *will* be the map — but there is **no
 published 2025–2026 rule changing advertising channels to reverse-engineer
 yet**. The channels that matter today are the 2004-era PERM rules in §2,
@@ -311,7 +311,7 @@ Source base: https://www.jobs.now/ (homepage + job page + sitemaps read,
   JSON API backing the page**. **Strong** (directly observed).
 - **How hiddenjob already uses it:** the local ledger already has a
   `jobs.now` source entry (per the Sept 26 sync: 325 postings across 13
-  sources *including* jobs.now), and Barklee's 2026-09-27 ~12:55 PDT
+  sources *including* jobs.now), and the applicant's 2026-09-27 ~12:55 PDT
   correction established `compliance-lead` as a first-class ranker tier for
   exactly these perm-style/lca-like/recruitment-notice listings rather than
   excluding them. This research validates that correction. **Strong**

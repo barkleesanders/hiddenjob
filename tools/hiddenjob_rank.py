@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rank hiddenjob ledger postings against Barklee's profile with qualification gates.
+"""Rank hiddenjob ledger postings against the applicant's profile with qualification gates.
 
 Reads the SQLite ledger, scores each live posting on title/company/description
 fit, hard-excludes Spanish-fluency-required roles, and prints a ranked shortlist
@@ -7,11 +7,11 @@ as JSON. Read-only: never mutates the ledger.
 
 Qualification model (improved 2026-09-25):
 - Location mentions alone NEVER make a posting actionable. A posting must match
-  Barklee's role families in the TITLE (role_fit >= ROLE_FIT_MIN) to be actionable.
+  the applicant's role families in the TITLE (role_fit >= ROLE_FIT_MIN) to be actionable.
 - Total score must clear ACTIONABLE_MIN.
 - Seniority band: individual contributor, ~2-8 yrs. Hard-exclude C-suite/VP/
   Director/principal-architect and roles demanding 15+ yrs.
-- Hard-exclude Spanish-fluency-required roles (Barklee is not fluent).
+- Hard-exclude Spanish-fluency-required roles (the applicant is not fluent).
 - Hard-exclude internships/unpaid roles and active-clearance-required roles.
 - Watch tier: plausible-but-risky (relocation-only on-site, senior-leaning).
 - Compliance-lead tier: perm-like / lca-like / recruitment-notice-like
@@ -77,7 +77,7 @@ SENIORITY_EXCLUDE = [
     r"\b(principal|distinguished|fellow)\s+(engineer|architect|scientist|pm)\b",
     r"\bvp\b.{0,20}\b(product|engineering|sales|success)\b",
     r"\b(head|chief)\b.{0,20}\bof\b",
-    # senior TPM band sits above Barklee's IC band (triaged 2026-09-26: OpenAI Senior TPM)
+    # senior TPM band sits above the applicant's IC band (triaged 2026-09-26: OpenAI Senior TPM)
     r"\bsenior\b.{0,30}\btechnical program manager\b",
     r"\bsenior\b.{0,10}\btpm\b",
 ]
@@ -106,14 +106,14 @@ EUROPE_LOCKED = [
 # the notice classification only changes the tier, not the fit.
 NOTICE_CLASSIFICATIONS = {"perm-like", "lca-like", "recruitment-notice-like"}
 HARD_EXCLUDE = [
-    # Spanish fluency (Barklee is not fluent — 2026-09-25)
+    # Spanish fluency (the applicant is not fluent — 2026-09-25)
     r"\bspanish\b.{0,60}\bfluent\b", r"\bfluent\b.{0,60}\bspanish\b",
     r"\bbilingual\b.{0,40}\bspanish\b", r"\bspanish\b.{0,40}\bbilingual\b",
     r"\bspanish\b.{0,30}\brequired\b", r"\bspanish\b.{0,30}\bspeaking\b",
     # internship / unpaid
     r"\bintern(ship)?\b.{0,30}\bunpaid\b", r"\bunpaid\b.{0,30}\bintern",
     r"\bthis is an unpaid\b",
-    # active clearance (Barklee holds none on record)
+    # active clearance (the applicant holds none on record)
     r"\bactive\s+(secret|top secret|ts/sci|security)\s+clearance\b",
     r"\bsecurity clearance.{0,20}required\b",
     r"\bsecret clearance\b.{0,40}\b(required|eligibility|eligible)\b",
@@ -135,7 +135,7 @@ LOCATION_NEGATIVE = [r"\b(london|berlin|toronto|dublin|sydney|singapore|tokyo)\b
 ROLE_FIT_MIN = 18   # must match a role family in the title — location alone is not enough
 ACTIONABLE_MIN = 20  # total score floor for the actionable tier
 
-# Low-competition signal (added 2026-11-18, from the r/interviews tactic Barklee
+# Low-competition signal (added 2026-11-18, from the r/interviews tactic the applicant
 # adopted: prioritize postings with very few applicants). These sources do not
 # expose applicant counts, so posting age is the proxy: a posting in its first
 # days has a fraction of the applicants of a weeks-old one — and this tool's

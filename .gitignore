@@ -13,3 +13,10 @@ materials/
 __pycache__/
 .pytest_cache/
 config/hiddenjobs-targets.json
+
+# Personal operational records (data-broker opt-outs, privacy requests)
+# contain the applicant's contact details — never commit them.
+*-optout-*.md
+fastpeoplesearch-*
+*-privacy-request*.md
+*.bak-*
