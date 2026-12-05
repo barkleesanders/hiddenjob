@@ -13,9 +13,11 @@ import concurrent.futures
 import hashlib
 import html
 import http.client
+import io
 import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -90,6 +92,10 @@ def is_challenge_page(lower_body: str) -> bool:
 RESILIENT_PROXY = os.environ.get("HIDDENJOB_PROXY", "http://127.0.0.1:8899")
 _proxy_opener: urllib.request.OpenerDirector | None = None
 _direct_down = False
+_mini_engaged = False
+
+_TRANSPORT_ERRORS = (urllib.error.URLError, TimeoutError, OSError,
+                    http.client.HTTPException)
 
 
 def _get_proxy_opener() -> urllib.request.OpenerDirector:
@@ -100,40 +106,180 @@ def _get_proxy_opener() -> urllib.request.OpenerDirector:
     return _proxy_opener
 
 
-def urlopen_resilient(req: urllib.request.Request, timeout: int):
-    """Open a request directly; on a transport failure, retry once through
-    the local resilient-egress proxy (127.0.0.1:8899).
+# --- Third route: the Mac mini, over SSH (added 2026-12-05) -----------------
+#
+# The direct and proxy legs above are NOT independent routes: both leave
+# this VM through the same gateway, whose onward-connection handling
+# stalls for hours at a time (see ~/workspace/tools/resilient-egress/
+# egress.py — "there is no true 'direct' path"; the 2026-12-05 morning
+# run lost all 16 sources with both legs nominally in place). The Mac
+# mini is a genuinely independent route: it has its own internet egress,
+# and the fleet SSH config to it already falls back between two local
+# paths, so SSH stays up exactly when VM egress is down. Probes on
+# 2026-12-05, mid-stall: Greenhouse API — VM direct 18.1s, VM proxy
+# 4.9s, Mini 0.12s; Ashby API — VM direct timeout, VM proxy 11.2s,
+# Mini 0.20s; Hacker News — VM direct timeout, Mini 0.17s.
 
-    Why: this VM's direct egress intermittently times out on every external
-    host for days at a time (Oct-Nov 2026). Every fetch in this module used
-    to go direct-only, so during those windows the sync captured nothing
-    while the report layer read the frozen ledger as "no new postings" —
-    the pipeline ran blind for weeks. HTTP responses (including HTTPError)
-    behave exactly as before; only transport failures retry, and localhost
-    targets (the USAJOBS shim) never go through the proxy.
+MINI_SSH_TARGET = os.environ.get("HIDDENJOB_MINI_SSH_TARGET", "mini")
+MINI_SSH_CONFIG = os.environ.get("HIDDENJOB_MINI_SSH_CONFIG",
+                                 "/home/hatch/.ssh/mini_ssh_config")
+_MINI_TRAILER = "\n__HIDDENJOB_MINI__ "
 
-    Circuit breaker (2026-11-30): direct-first per request meant every
-    board in an outage window burned a full timeout before falling back,
-    so the 2026-11-30 morning run exhausted its ATS phase deadline on
-    timeouts and deferred 41 boards — blind again despite the fallback
-    existing. Once any direct attempt fails on transport in this process,
-    the direct route is marked down and every later external request in
-    the run goes proxy-first. A healthy direct route is unaffected: the
-    flag is only set by an observed failure, never by a timer.
+
+def _mini_route_enabled() -> bool:
+    return os.environ.get("HIDDENJOB_MINI_ROUTE", "on").strip().lower() != "off"
+
+
+class _MiniResponse:
+    """Stand-in for the response urlopen returns, covering exactly what
+    this module's callers use: .status, .geturl(), .read(), close(), and
+    the context-manager protocol."""
+
+    def __init__(self, body: bytes, status: int, url: str):
+        self._body = body
+        self._pos = 0
+        self.status = status
+        self._url = url
+
+    def read(self, amt: int | None = None) -> bytes:
+        if amt is None:
+            chunk = self._body[self._pos:]
+            self._pos = len(self._body)
+            return chunk
+        chunk = self._body[self._pos:self._pos + amt]
+        self._pos += len(chunk)
+        return chunk
+
+    def geturl(self) -> str:
+        return self._url
+
+    def close(self) -> None:
+        pass
+
+    def __enter__(self) -> "_MiniResponse":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        self.close()
+        return False
+
+
+def _mini_fetch(req: urllib.request.Request, timeout: int) -> _MiniResponse:
+    """Fetch req on the Mac mini: ssh to the fleet target and run curl
+    there, so the request leaves from the Mini's network, not the VM's.
+
+    Mirrors urlopen's contract: 2xx/3xx-after-redirects return a response;
+    an HTTP status >= 400 raises HTTPError carrying the body (callers key
+    off .code exactly as with urllib); any ssh/curl transport problem
+    raises URLError. The caller's timeout bounds the remote curl
+    (--max-time) and the whole ssh invocation (subprocess timeout), so a
+    hung connection cannot hang the sync past its budgets.
     """
-    global _direct_down
+    budget = max(1, int(timeout))
+    curl = ["curl", "-sS", "-L", "--max-time", str(budget),
+            "-w", _MINI_TRAILER + "%{http_code} %{url_effective}"]
+    for key, value in req.header_items():
+        curl += ["-H", f"{key}: {value}"]
+    method = req.get_method()
+    if req.data is not None:
+        curl += ["--data-binary", "@-"]
+    if method not in ("GET", "POST"):
+        curl += ["-X", method]
+    curl.append(req.full_url)
+    remote = " ".join(shlex.quote(part) for part in curl)
+    cmd = ["ssh", "-F", MINI_SSH_CONFIG, "-o", "BatchMode=yes",
+           MINI_SSH_TARGET, remote]
+    try:
+        proc = subprocess.run(cmd, input=req.data, capture_output=True,
+                              timeout=budget + 15)
+    except subprocess.TimeoutExpired as exc:
+        raise urllib.error.URLError(
+            f"mini route: ssh exceeded its {budget + 15}s budget") from exc
+    except OSError as exc:
+        raise urllib.error.URLError(f"mini route: ssh failed to start: {exc}") from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", "replace")[:200].strip()
+        raise urllib.error.URLError(
+            f"mini route: ssh/curl exit {proc.returncode}: {detail}")
+    out = proc.stdout
+    idx = out.rfind(_MINI_TRAILER.encode())
+    if idx < 0:
+        raise urllib.error.URLError("mini route: curl output missing its status trailer")
+    body = out[:idx]
+    trailer = out[idx + len(_MINI_TRAILER):].decode("utf-8", "replace").strip()
+    status_text, _, final_url = trailer.partition(" ")
+    try:
+        status = int(status_text)
+    except ValueError as exc:
+        raise urllib.error.URLError(
+            f"mini route: unparseable status trailer {trailer[:80]!r}") from exc
+    if status >= 400:
+        raise urllib.error.HTTPError(req.full_url, status, f"HTTP {status}",
+                                     http.client.HTTPMessage(), io.BytesIO(body))
+    return _MiniResponse(body, status, final_url.strip() or req.full_url)
+
+
+def urlopen_resilient(req: urllib.request.Request, timeout: int):
+    """Open a request through up to three routes, in order: direct from
+    this VM, the local resilient-egress proxy (127.0.0.1:8899), and the
+    Mac mini over SSH.
+
+    Why: this VM's egress intermittently times out on every external host
+    for days at a time (Oct-Dec 2026). Every fetch in this module used to
+    go direct-only, so during those windows the sync captured nothing
+    while the report layer read the frozen ledger as "no new postings" —
+    the pipeline ran blind for weeks. The proxy retry (2026-11-29) was
+    not enough: direct and proxy share the VM's one gateway, so a gateway
+    stall kills both (2026-12-05: all 16 sources lost). The Mini route
+    (2026-12-05) is the first fallback with an independent network path.
+
+    Semantics, unchanged since the first version: only transport failures
+    (timeout, URLError, connection error) fall through to the next route.
+    An HTTP response — including HTTPError — is a real answer from
+    whichever route produced it and is never rerouted. Localhost targets
+    (the USAJOBS shim) use no fallback at all.
+
+    Circuit breakers: the first direct transport failure marks the direct
+    route down for the rest of the process (2026-11-30: otherwise every
+    board burned a full timeout before falling back and the ATS phase
+    deadline was exhausted by timeouts). Likewise, once a request has
+    fallen all the way through to the Mini route, later external requests
+    go Mini-first instead of re-burning two dead routes each; if the Mini
+    route itself transport-fails, the request falls back to the VM legs
+    in case they recovered. Breakers are set only by observed failures,
+    never by timers. Env overrides: HIDDENJOB_MINI_ROUTE=off restores
+    the two-route behavior; HIDDENJOB_FORCE_DIRECT_DOWN=1 marks the
+    direct route down without an attempt (sabotage tests).
+    """
+    global _direct_down, _mini_engaged
     host = urllib.parse.urlparse(req.full_url).hostname or ""
     if host in ("127.0.0.1", "localhost"):
         return urllib.request.urlopen(req, timeout=timeout)
-    if _direct_down:
-        return _get_proxy_opener().open(req, timeout=timeout)
+    if os.environ.get("HIDDENJOB_FORCE_DIRECT_DOWN") == "1":
+        _direct_down = True
+    if _mini_engaged and _mini_route_enabled():
+        try:
+            return _mini_fetch(req, timeout)
+        except urllib.error.HTTPError:
+            raise
+        except _TRANSPORT_ERRORS:
+            pass  # Mini is down too; try the VM legs below.
+    if not _direct_down:
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except _TRANSPORT_ERRORS:
+            _direct_down = True
     try:
-        return urllib.request.urlopen(req, timeout=timeout)
+        return _get_proxy_opener().open(req, timeout=timeout)
     except urllib.error.HTTPError:
         raise
-    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
-        _direct_down = True
-        return _get_proxy_opener().open(req, timeout=timeout)
+    except _TRANSPORT_ERRORS:
+        if not _mini_route_enabled():
+            raise
+    _mini_engaged = True
+    return _mini_fetch(req, timeout)
 
 
 def fetch(url: str, timeout: int = 25) -> tuple[str, str]:

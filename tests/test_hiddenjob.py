@@ -741,3 +741,190 @@ class BlindRunGateTests(unittest.TestCase):
             self.assertIs(hiddenjob.urlopen_resilient(req, 5), sentinel)
             direct.assert_called_once()
         fake_opener.open.assert_not_called()
+
+
+class MiniRouteTests(unittest.TestCase):
+    """Regression tests for the third fetch route (2026-12-05): the direct
+    and proxy legs both traverse this VM's single gateway, so the gateway
+    stall that morning killed all 16 sources with both fallbacks in place
+    (measured=0, blind). The Mac mini route leaves from a different
+    network entirely and is the first fallback that can survive it."""
+
+    def setUp(self):
+        hiddenjob._direct_down = False
+        hiddenjob._mini_engaged = False
+
+    def tearDown(self):
+        hiddenjob._direct_down = False
+        hiddenjob._mini_engaged = False
+
+    def _req(self, url="https://boards-api.greenhouse.io/v1/boards/x/jobs"):
+        return urllib.request.Request(url)
+
+    def _dead_vm_legs(self):
+        """Patch direct + proxy to transport-fail; returns (direct, opener)."""
+        direct = mock.Mock(side_effect=urllib.error.URLError("timed out"))
+        opener = mock.Mock()
+        opener.open.side_effect = urllib.error.URLError("timed out")
+        return direct, opener
+
+    def test_mini_route_serves_when_direct_and_proxy_transport_fail(self):
+        sentinel = object()
+        direct, opener = self._dead_vm_legs()
+        with mock.patch.object(hiddenjob.urllib.request, "urlopen", direct), \
+             mock.patch.object(hiddenjob, "_proxy_opener", opener), \
+             mock.patch.object(hiddenjob, "_mini_fetch", return_value=sentinel) as mini:
+            self.assertIs(hiddenjob.urlopen_resilient(self._req(), 5), sentinel)
+        mini.assert_called_once()
+        self.assertTrue(hiddenjob._mini_engaged)
+
+    def test_http_error_from_direct_is_not_rerouted(self):
+        req = self._req()
+        opener = mock.Mock()
+        with mock.patch.object(hiddenjob.urllib.request, "urlopen",
+                               side_effect=urllib.error.HTTPError(
+                                   req.full_url, 500, "server error", None, None)), \
+             mock.patch.object(hiddenjob, "_proxy_opener", opener), \
+             mock.patch.object(hiddenjob, "_mini_fetch") as mini:
+            with self.assertRaises(urllib.error.HTTPError):
+                hiddenjob.urlopen_resilient(req, 5)
+        opener.open.assert_not_called()
+        mini.assert_not_called()
+
+    def test_http_error_from_proxy_is_not_rerouted(self):
+        req = self._req()
+        opener = mock.Mock()
+        opener.open.side_effect = urllib.error.HTTPError(
+            req.full_url, 403, "forbidden", None, None)
+        with mock.patch.object(hiddenjob.urllib.request, "urlopen",
+                               side_effect=urllib.error.URLError("timed out")), \
+             mock.patch.object(hiddenjob, "_proxy_opener", opener), \
+             mock.patch.object(hiddenjob, "_mini_fetch") as mini:
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                hiddenjob.urlopen_resilient(req, 5)
+        self.assertEqual(caught.exception.code, 403)
+        mini.assert_not_called()
+
+    def test_http_error_from_mini_route_is_not_rerouted(self):
+        req = self._req()
+        direct, opener = self._dead_vm_legs()
+        err = urllib.error.HTTPError(req.full_url, 404, "not found", None, None)
+        with mock.patch.object(hiddenjob.urllib.request, "urlopen", direct), \
+             mock.patch.object(hiddenjob, "_proxy_opener", opener), \
+             mock.patch.object(hiddenjob, "_mini_fetch", side_effect=err):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                hiddenjob.urlopen_resilient(req, 5)
+        self.assertEqual(caught.exception.code, 404)
+
+    def test_breaker_sends_later_requests_mini_first(self):
+        """Once a request has fallen through to the Mini route, the next
+        request must not re-burn the two dead VM routes first."""
+        sentinel1, sentinel2 = object(), object()
+        direct, opener = self._dead_vm_legs()
+        with mock.patch.object(hiddenjob.urllib.request, "urlopen", direct), \
+             mock.patch.object(hiddenjob, "_proxy_opener", opener), \
+             mock.patch.object(hiddenjob, "_mini_fetch",
+                               side_effect=[sentinel1, sentinel2]) as mini:
+            self.assertIs(hiddenjob.urlopen_resilient(self._req(), 5), sentinel1)
+            self.assertEqual(direct.call_count, 1)
+            self.assertEqual(opener.open.call_count, 1)
+            self.assertIs(hiddenjob.urlopen_resilient(self._req(), 5), sentinel2)
+            self.assertEqual(direct.call_count, 1)
+            self.assertEqual(opener.open.call_count, 1)
+            self.assertEqual(mini.call_count, 2)
+
+    def test_mini_engaged_falls_back_to_vm_legs_when_mini_fails(self):
+        hiddenjob._mini_engaged = True
+        sentinel = object()
+        with mock.patch.object(hiddenjob, "_mini_fetch",
+                               side_effect=urllib.error.URLError("ssh down")), \
+             mock.patch.object(hiddenjob.urllib.request, "urlopen",
+                               return_value=sentinel):
+            self.assertIs(hiddenjob.urlopen_resilient(self._req(), 5), sentinel)
+
+    def test_localhost_is_never_mini_routed(self):
+        hiddenjob._mini_engaged = True
+        sentinel = object()
+        with mock.patch.object(hiddenjob.urllib.request, "urlopen",
+                               return_value=sentinel) as direct, \
+             mock.patch.object(hiddenjob, "_mini_fetch") as mini:
+            req = urllib.request.Request("http://127.0.0.1:18711/api/search?x=1")
+            self.assertIs(hiddenjob.urlopen_resilient(req, 5), sentinel)
+            direct.assert_called_once()
+        mini.assert_not_called()
+
+    def test_mini_route_disabled_via_env_restores_two_route_behavior(self):
+        direct, opener = self._dead_vm_legs()
+        with mock.patch.dict(os.environ, {"HIDDENJOB_MINI_ROUTE": "off"}), \
+             mock.patch.object(hiddenjob.urllib.request, "urlopen", direct), \
+             mock.patch.object(hiddenjob, "_proxy_opener", opener), \
+             mock.patch.object(hiddenjob, "_mini_fetch") as mini:
+            with self.assertRaises(urllib.error.URLError):
+                hiddenjob.urlopen_resilient(self._req(), 5)
+        mini.assert_not_called()
+        self.assertFalse(hiddenjob._mini_engaged)
+
+    def test_force_direct_down_skips_direct_attempt(self):
+        sentinel = object()
+        opener = mock.Mock()
+        opener.open.return_value = sentinel
+        direct = mock.Mock(side_effect=AssertionError("direct must be skipped"))
+        with mock.patch.dict(os.environ, {"HIDDENJOB_FORCE_DIRECT_DOWN": "1"}), \
+             mock.patch.object(hiddenjob.urllib.request, "urlopen", direct), \
+             mock.patch.object(hiddenjob, "_proxy_opener", opener):
+            self.assertIs(hiddenjob.urlopen_resilient(self._req(), 5), sentinel)
+        direct.assert_not_called()
+        self.assertTrue(hiddenjob._direct_down)
+
+    def _fake_subprocess(self, run_result=None, run_side_effect=None):
+        fake = mock.Mock()
+        fake.TimeoutExpired = subprocess.TimeoutExpired
+        if run_side_effect is not None:
+            fake.run = mock.Mock(side_effect=run_side_effect)
+        else:
+            fake.run = mock.Mock(return_value=run_result)
+        return fake
+
+    def test_mini_fetch_builds_ssh_curl_and_parses_trailer(self):
+        proc = mock.Mock(returncode=0, stderr=b"",
+                         stdout=b'{"ok": true}\n__HIDDENJOB_MINI__ 200 https://example.test/final')
+        fake = self._fake_subprocess(run_result=proc)
+        req = urllib.request.Request("https://example.test/start",
+                                     headers={"User-Agent": "Hiddenjob-Test"})
+        with mock.patch.object(hiddenjob, "subprocess", fake):
+            with hiddenjob._mini_fetch(req, 7) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.geturl(), "https://example.test/final")
+                self.assertEqual(resp.read(), b'{"ok": true}')
+        cmd = fake.run.call_args[0][0]
+        self.assertEqual(cmd[0], "ssh")
+        self.assertEqual(cmd[1:3], ["-F", hiddenjob.MINI_SSH_CONFIG])
+        remote = cmd[-1]
+        self.assertIn("curl", remote)
+        self.assertIn("--max-time", remote)
+        self.assertIn("https://example.test/start", remote)
+        self.assertIn("User-agent: Hiddenjob-Test", remote)
+        self.assertEqual(fake.run.call_args[1]["timeout"], 22)
+
+    def test_mini_fetch_http_error_carries_status_and_body(self):
+        proc = mock.Mock(returncode=0, stderr=b"",
+                         stdout=b"missing\n__HIDDENJOB_MINI__ 404 https://example.test/x")
+        fake = self._fake_subprocess(run_result=proc)
+        with mock.patch.object(hiddenjob, "subprocess", fake):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                hiddenjob._mini_fetch(self._req("https://example.test/x"), 5)
+        self.assertEqual(caught.exception.code, 404)
+        self.assertEqual(caught.exception.read(), b"missing")
+
+    def test_mini_fetch_transport_failures_raise_urlerror(self):
+        proc = mock.Mock(returncode=255, stderr=b"ssh: connect failed", stdout=b"")
+        fake = self._fake_subprocess(run_result=proc)
+        with mock.patch.object(hiddenjob, "subprocess", fake):
+            with self.assertRaises(urllib.error.URLError) as caught:
+                hiddenjob._mini_fetch(self._req("https://example.test/x"), 5)
+        self.assertNotIsInstance(caught.exception, urllib.error.HTTPError)
+        fake_timeout = self._fake_subprocess(
+            run_side_effect=subprocess.TimeoutExpired(cmd=["ssh"], timeout=20))
+        with mock.patch.object(hiddenjob, "subprocess", fake_timeout):
+            with self.assertRaises(urllib.error.URLError):
+                hiddenjob._mini_fetch(self._req("https://example.test/x"), 5)
