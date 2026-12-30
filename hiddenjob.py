@@ -1471,9 +1471,23 @@ def cmd_stage(args: argparse.Namespace) -> int:
     exists = con.execute("SELECT 1 FROM jobs WHERE url=?", (args.url,)).fetchone()
     if not exists:
         raise SystemExit("That URL is not in the local evidence ledger. Sync and review the posting first.")
-    con.execute("INSERT INTO applications(job_url,state,note,updated_at) VALUES(?,?,?,?) ON CONFLICT(job_url) DO UPDATE SET state=excluded.state,note=excluded.note,updated_at=excluded.updated_at", (args.url, "staged", args.note or "", now()))
-    con.commit()
-    print("Staged for human review. No application was submitted or sent.")
+    app = con.execute("SELECT state FROM applications WHERE job_url=?", (args.url,)).fetchone()
+    if app is None:
+        con.execute("INSERT INTO applications(job_url,state,note,updated_at) VALUES(?,?,?,?)", (args.url, "staged", args.note or "", now()))
+        con.commit()
+        print("Staged for human review. No application was submitted or sent.")
+        return 0
+    state = app["state"]
+    if state not in {"staged", "drafted"}:
+        # Re-staging must never roll an application back from submitted, interview,
+        # offer, prefilled and so on, or 'apply' would treat it as new again.
+        raise SystemExit(f"Already {state} for {args.url}; refusing to stage it again. Use 'track' to change its state.")
+    if args.note is not None:
+        con.execute("UPDATE applications SET note=?,updated_at=? WHERE job_url=?", (args.note, now(), args.url))
+        con.commit()
+        print(f"Already {state}; note updated. No application was submitted or sent.")
+    else:
+        print(f"Already {state}; nothing changed. No application was submitted or sent.")
     return 0
 
 

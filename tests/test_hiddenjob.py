@@ -928,3 +928,122 @@ class MiniRouteTests(unittest.TestCase):
         with mock.patch.object(hiddenjob, "subprocess", fake_timeout):
             with self.assertRaises(urllib.error.URLError):
                 hiddenjob._mini_fetch(self._req("https://example.test/x"), 5)
+
+
+class StageKeepsProgressTests(unittest.TestCase):
+    """Re-staging a URL must not roll an application back. Temporary ledgers only."""
+
+    URL = "https://example.test/jobs/1"
+
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        root = Path(self._temp.name); (root / "config").mkdir()
+        self.config = root / "config" / "targets.json"
+        self.config.write_text(json.dumps({"data_dir": "ledger", "sources": []}))
+        con, _ = hiddenjob.with_db(self._args())
+        con.execute("INSERT INTO jobs(url,source,last_checked) VALUES(?,?,?)", (self.URL, "test", "2026-01-01T00:00:00+00:00"))
+        con.commit(); con.close()
+
+    def _args(self, **extra):
+        return argparse.Namespace(config=str(self.config), url=self.URL, **extra)
+
+    def _stage(self, note=None):
+        return hiddenjob.cmd_stage(self._args(note=note))
+
+    def _track(self, state, note=None):
+        return hiddenjob.cmd_track(self._args(state=state, note=note))
+
+    def _row(self):
+        con, _ = hiddenjob.with_db(self._args())
+        try:
+            row = con.execute("SELECT state,note,updated_at FROM applications WHERE job_url=?", (self.URL,)).fetchone()
+            return None if row is None else dict(row)
+        finally:
+            con.close()
+
+    def _set_updated_at(self, value):
+        con, _ = hiddenjob.with_db(self._args())
+        con.execute("UPDATE applications SET updated_at=? WHERE job_url=?", (value, self.URL)); con.commit(); con.close()
+
+    def test_staging_new_url_creates_staged_record(self):
+        self.assertEqual(self._stage(note="looks good"), 0)
+        row = self._row()
+        self.assertEqual(row["state"], "staged"); self.assertEqual(row["note"], "looks good")
+        self.assertTrue(row["updated_at"])
+
+    def test_staging_new_url_without_note_stores_empty_note(self):
+        self.assertEqual(self._stage(), 0)
+        self.assertEqual(self._row()["note"], "")
+
+    def test_staging_unknown_url_still_refused(self):
+        with self.assertRaises(SystemExit):
+            hiddenjob.cmd_stage(argparse.Namespace(config=str(self.config), url="https://example.test/jobs/unknown", note=None))
+
+    def test_restaging_submitted_keeps_record_and_exits_nonzero(self):
+        self._stage(note="first look"); self._track("submitted", note="confirmation 123")
+        self._set_updated_at("2026-02-02T00:00:00+00:00")
+        before = self._row()
+        with self.assertRaises(SystemExit) as caught:
+            self._stage(note="should not land")
+        self.assertIn("submitted", str(caught.exception.code))
+        self.assertEqual(self._row(), before)
+
+    def test_restaging_any_progressed_state_is_refused(self):
+        for state in ["submitted", "interview", "offer", "rejected", "withdrawn", "closed", "prefilled"]:
+            with self.subTest(state=state):
+                self._stage()
+                con, _ = hiddenjob.with_db(self._args())
+                con.execute("UPDATE applications SET state=?,note=?,updated_at=? WHERE job_url=?", (state, "kept", "2026-03-03T00:00:00+00:00", self.URL))
+                con.commit(); con.close()
+                before = self._row()
+                with self.assertRaises(SystemExit) as caught:
+                    self._stage()
+                self.assertIn(state, str(caught.exception.code))
+                self.assertEqual(self._row(), before)
+                con, _ = hiddenjob.with_db(self._args())
+                con.execute("DELETE FROM applications WHERE job_url=?", (self.URL,)); con.commit(); con.close()
+
+    def test_apply_still_refuses_after_restage_attempt_on_submitted(self):
+        self._stage(); self._track("submitted")
+        with self.assertRaises(SystemExit):
+            self._stage()
+        apply_args = self._args(profile="/nonexistent/profile.json", submit=False, confirm_submit=False, dry_run=True)
+        with mock.patch.object(hiddenjob.subprocess, "run") as run:
+            with self.assertRaises(SystemExit) as caught:
+                hiddenjob.cmd_apply(apply_args)
+        run.assert_not_called()
+        self.assertIn("refusing to apply twice", str(caught.exception.code))
+
+    def test_restaging_staged_or_drafted_keeps_state_and_note_without_new_note(self):
+        for state in ["staged", "drafted"]:
+            with self.subTest(state=state):
+                self._stage(note="original")
+                if state == "drafted":
+                    self._track("drafted", note="original")
+                self._set_updated_at("2026-04-04T00:00:00+00:00")
+                before = self._row()
+                self.assertEqual(self._stage(), 0)
+                self.assertEqual(self._row(), before)
+                con, _ = hiddenjob.with_db(self._args())
+                con.execute("DELETE FROM applications WHERE job_url=?", (self.URL,)); con.commit(); con.close()
+
+    def test_restaging_staged_or_drafted_replaces_note_when_given(self):
+        for state in ["staged", "drafted"]:
+            with self.subTest(state=state):
+                self._stage(note="original")
+                if state == "drafted":
+                    self._track("drafted", note="original")
+                self.assertEqual(self._stage(note="updated"), 0)
+                row = self._row()
+                self.assertEqual(row["state"], state); self.assertEqual(row["note"], "updated")
+                con, _ = hiddenjob.with_db(self._args())
+                con.execute("DELETE FROM applications WHERE job_url=?", (self.URL,)); con.commit(); con.close()
+
+    def test_cli_restage_of_submitted_exits_nonzero_naming_state(self):
+        self._stage(); self._track("submitted", note="kept")
+        result = subprocess.run(["python3", str(Path(__file__).parents[1] / "hiddenjob.py"), "--config", str(self.config), "stage", self.URL],
+                                text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("submitted", result.stderr)
+        row = self._row(); self.assertEqual(row["state"], "submitted"); self.assertEqual(row["note"], "kept")
