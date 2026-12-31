@@ -23,10 +23,27 @@ FIELD_PATTERNS = [
     (r"first.?name|given.?name|^fname$", "first_name"),
     (r"last.?name|family.?name|surname|^lname$", "last_name"),
     (r"^(full.?)?name$|candidate name", "full_name"),
-    (r"e-?mail", "email"), (r"phone|mobile|tel\\b", "phone"),
-    (r"linkedin", "linkedin"), (r"^city$|city\\b", "city"),
+    (r"e-?mail", "email"), (r"phone|mobile|(?<![a-z])tel(?![a-z])", "phone"),
+    (r"linkedin", "linkedin"), (r"(?<![a-z])city(?![a-z])", "city"),
     (r"state/province|region|^state$", "state"), (r"country", "country"),
 ]
+
+
+FIELD_ATTRIBUTES = ("name", "id", "placeholder", "aria", "label")
+
+
+def match_field(field: dict, profile: dict) -> str | None:
+    """Return the first profile key whose pattern matches the field and has a value.
+
+    Each attribute (name, id, placeholder, aria, label) is tested on its own, so
+    anchored patterns such as ``^state$`` see a bare ``state`` rather than all
+    attributes joined into one string.
+    """
+    values = [str(field.get(k) or "").strip().lower() for k in FIELD_ATTRIBUTES]
+    for pattern, key in FIELD_PATTERNS:
+        if profile.get(key) and any(value and re.search(pattern, value) for value in values):
+            return key
+    return None
 
 
 def call(binary: str, *args: str, timeout: int = 60) -> str:
@@ -38,7 +55,7 @@ def call(binary: str, *args: str, timeout: int = 60) -> str:
 
 def open_tab(binary: str, url: str) -> str:
     output = call(binary, "open", url)
-    match = re.search(r"\\b(\\d{5,})\\b", output)
+    match = re.search(r"\b(\d{5,})\b", output)
     if not match:
         raise RuntimeError("could not determine browser tab id")
     return match.group(1)
@@ -124,10 +141,9 @@ def main() -> int:
     for field in state.get("fields", []):
         if field.get("type") in {"file", "checkbox", "radio", "submit", "button"} or field.get("value"):
             continue
-        label = " ".join(str(field.get(k, "")) for k in ("name", "id", "placeholder", "aria", "label")).lower()
-        for pattern, key in FIELD_PATTERNS:
-            if re.search(pattern, label) and profile.get(key):
-                set_value(binary, tab, int(field["i"]), str(profile[key])); result["filled"].append(key); break
+        key = match_field(field, profile)
+        if key:
+            set_value(binary, tab, int(field["i"]), str(profile[key])); result["filled"].append(key)
     result["resume"] = attach_resume(binary, tab, Path(profile["resume_path"]).expanduser())
     try:
         call(binary, "shot", tab, str(output / "prefilled.png")); result["screenshot"] = str(output / "prefilled.png")
