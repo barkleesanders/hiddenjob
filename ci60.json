@@ -1,0 +1,11 @@
+{
+  "hard_limit_seconds": 60,
+  "slow_threshold": 10,
+  "test_command": "python3 -m unittest discover -s tests",
+  "nightly_globs": [
+    "test/e2e/**",
+    "tests/e2e/**",
+    "**/*e2e*",
+    "**/*slow*"
+  ]
+}
